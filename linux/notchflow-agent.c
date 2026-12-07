@@ -58,28 +58,61 @@ static void logf_(const char *fmt, ...) {
 // ------------------------------------------------------------------ display
 static int ignore_errors(Display *d, XErrorEvent *e) { (void)d; (void)e; return 0; }
 
+// Displays served by a virtual X server (Xvfb, Xvnc, ...) are invisible to the
+// person at the desk; an agent attached to one moves a pointer nobody can see.
+static int is_virtual_display(int num) {
+    DIR *proc = opendir("/proc");
+    if (!proc) return 0;
+    struct dirent *e;
+    int found = 0;
+    while (!found && (e = readdir(proc))) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        char path[300], buf[1024];
+        snprintf(path, sizeof path, "/proc/%s/cmdline", e->d_name);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        if (!n) continue;
+        buf[n] = 0;
+        const char *exe = strrchr(buf, '/') ? strrchr(buf, '/') + 1 : buf;
+        if (strncmp(exe, "Xvfb", 4) && strncmp(exe, "Xvnc", 4) && strncmp(exe, "Xtigervnc", 9)
+            && strncmp(exe, "Xephyr", 6) && strncmp(exe, "Xdummy", 6)) continue;
+        for (size_t i = 0; i < n; i += strlen(buf + i) + 1)
+            if (buf[i] == ':' && atoi(buf + i + 1) == num) { found = 1; break; }
+    }
+    closedir(proc);
+    return found;
+}
+
 static Display *open_display(void) {
-    Display *d = XOpenDisplay(NULL);
-    if (d) return d;
-    // started over SSH: find the desktop's display and its X authority ourselves
+    const char *env = getenv("DISPLAY");
+    if (env && *env) { Display *d = XOpenDisplay(NULL); if (d) return d; }
+    // started over SSH: find the desktop's display and its X authority ourselves.
+    // First pass takes only real displays; the second falls back to virtual ones.
     const char *auths[] = {getenv("XAUTHORITY"), NULL, NULL};
     char a1[256], a2[256];
     snprintf(a1, sizeof a1, "/run/user/%d/gdm/Xauthority", (int)getuid());
     snprintf(a2, sizeof a2, "%s/.Xauthority", getenv("HOME") ? getenv("HOME") : "");
     auths[1] = a1; auths[2] = a2;
-    DIR *dir = opendir("/tmp/.X11-unix");
-    if (!dir) return NULL;
-    struct dirent *e;
-    while ((e = readdir(dir))) {
-        if (e->d_name[0] != 'X') continue;
-        char disp[32]; snprintf(disp, sizeof disp, ":%s", e->d_name + 1);
-        for (int i = 0; i < 3; i++) {
-            if (!auths[i] || access(auths[i], R_OK)) continue;
-            setenv("XAUTHORITY", auths[i], 1);
-            if ((d = XOpenDisplay(disp))) { setenv("DISPLAY", disp, 1); closedir(dir); return d; }
+    for (int pass = 0; pass < 2; pass++) {
+        DIR *dir = opendir("/tmp/.X11-unix");
+        if (!dir) return NULL;
+        struct dirent *e;
+        while ((e = readdir(dir))) {
+            if (e->d_name[0] != 'X') continue;
+            int num = atoi(e->d_name + 1);
+            if (is_virtual_display(num) != pass) continue;
+            char disp[32]; snprintf(disp, sizeof disp, ":%d", num);
+            for (int i = 0; i < 3; i++) {
+                if (!auths[i] || access(auths[i], R_OK)) continue;
+                setenv("XAUTHORITY", auths[i], 1);
+                Display *d = XOpenDisplay(disp);
+                if (d) { setenv("DISPLAY", disp, 1); closedir(dir); return d; }
+            }
         }
+        closedir(dir);
     }
-    closedir(dir);
     return NULL;
 }
 
