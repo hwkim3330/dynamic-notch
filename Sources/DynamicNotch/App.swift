@@ -54,7 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         providers = [nowPlaying, obs, HardwareSensors(model: model), ClaudeProvider(model: model), CodexProvider(model: model),
                      BatteryProvider(model: model), ScreenLockProvider(model: model),
                      SensorProvider(model: model), DownloadsProvider(model: model), RemoteProvider(model: model),
-                     UsageProvider(model: model)]
+                     UsageProvider(model: model), RingProvider(model: model)]
 
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                object: nil, queue: .main) { [weak self] _ in

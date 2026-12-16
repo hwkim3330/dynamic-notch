@@ -149,6 +149,21 @@ public struct Recording: Equatable {
     }
 }
 
+/// 콜미 스마트링 (QRing 앱 계열) — 배터리·오늘 걸음·심박
+public struct RingInfo: Equatable {
+    public var name: String?
+    public var battery: Int?
+    public var charging = false
+    public var steps: Int?
+    public var meters: Int?
+    public var heart: Int?
+    public var heartAt: Date?
+    public var readAt: Date?
+    public var note: String?
+    public var busy = false
+    public init() {}
+}
+
 public enum CallState: Equatable {
     case ringing(name: String, subtitle: String)
     case active(name: String, since: Date)
@@ -221,6 +236,10 @@ public final class NotchModel: ObservableObject {
     @Published public var trackpadGrams: Double?
     @Published public var trackpadTouching = false
     public var onTare: (() -> Void)?
+    /// 스마트링 — 한 번이라도 찾으면 센서 탭에 줄이 생긴다
+    @Published public var ring: RingInfo?
+    public var onRingRead: (() -> Void)?
+    public var onRingHeart: (() -> Void)?
     @Published public var sessions: [ClaudeSession] = []
     @Published public var tab: NotchTab = .claude
     @Published public var usage: UsageSnapshot?
@@ -320,7 +339,7 @@ public final class NotchModel: ObservableObject {
             case .music:
                 return Layout(size: CGSize(width: wide, height: n.height + 142), topRadius: 12, bottomRadius: 32)
             case .sensors:
-                return Layout(size: CGSize(width: wide, height: n.height + 118), topRadius: 12, bottomRadius: 30)
+                return Layout(size: CGSize(width: wide, height: n.height + 118 + (ring == nil ? 0 : 40)), topRadius: 12, bottomRadius: 30)
             }
         }
     }
