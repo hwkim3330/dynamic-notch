@@ -38,51 +38,80 @@ struct RingState {
 
 enum RingJob { case read, heart }
 
+/// QRing 앱처럼 한 번 붙으면 연결을 유지한다. 가만히 붙어 있는 연결은 반지 전기를 거의 안 쓰고,
+/// 매번 새로 붙었다 끊는 것(광고·연결·서비스 찾기)이 훨씬 비싸다. 끊기면 다시 붙기를 기다린다.
 final class RingLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     private(set) var state = RingState()
     private(set) var job: RingJob?
+    private(set) var ready = false
     var onChange: (() -> Void)?
     var verbose = false
 
     private var central: CBCentralManager!
     private var peripheral: CBPeripheral?
     private var rx: CBCharacteristic?
-    private var waiting: RingJob?
     private var deadline: DispatchWorkItem?
     private var quiet: DispatchWorkItem?
+    private var scanStop: DispatchWorkItem?
     private var stepSum = 0, meterSum = 0
     private var beats: [Int] = []
-    private let savedKey = "ringIdentifier"
+    private let savedKey = "ringIdentifier", nameKey = "ringName"
 
     override init() {
         super.init()
+        state.name = UserDefaults.standard.string(forKey: nameKey)
         central = CBCentralManager(delegate: self, queue: .main)
     }
 
     var bluetoothOn: Bool { central.state == .poweredOn }
 
     func run(_ j: RingJob) {
-        if job != nil { return }
-        guard bluetoothOn else { waiting = j; return }
+        if job != nil || !bluetoothOn { return }
         job = j
         state.note = j == .heart ? "심박 재는 중… 반지를 끼고 가만히 있어 주세요" : "읽는 중…"
         onChange?()
-        after(&deadline, j == .heart ? 70 : 40) { [weak self] in
-            self?.finish(self?.peripheral == nil ? "반지를 못 찾음: 충전기에 올리거나 폰의 QRing 앱을 꺼 주세요" : "응답 없음")
+        after(&deadline, j == .heart ? 70 : 30) { [weak self] in
+            guard let self else { return }
+            self.finish(self.ready ? "응답 없음" : "반지가 연결 안 됨: 멀리 있거나 폰의 QRing이 잡고 있어요")
         }
-        // 같은 기기를 여러 번 받아야 이름이 늦게 오는 광고도 잡힌다
-        central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+        if ready { start() } else { attach() }
     }
 
     /// Forget the saved ring and pick the next one that shows up.
     func forget() {
+        if let p = peripheral { central.cancelPeripheralConnection(p) }
+        peripheral = nil; rx = nil; ready = false
         UserDefaults.standard.removeObject(forKey: savedKey)
+        UserDefaults.standard.removeObject(forKey: nameKey)
         state = RingState()
         onChange?()
         run(.read)
     }
 
     // MARK: flow
+
+    /// 저장된 반지면 바로 연결을 걸어 둔다(반지가 범위에 들어오면 붙는다). 처음이면 1분만 찾는다.
+    private func attach() {
+        guard bluetoothOn, peripheral == nil else { return }
+        if let id = UserDefaults.standard.string(forKey: savedKey).flatMap(UUID.init(uuidString:)),
+           let p = central.retrievePeripherals(withIdentifiers: [id]).first {
+            use(p)
+            return
+        }
+        // 같은 기기를 여러 번 받아야 이름이 늦게 오는 광고도 잡힌다
+        central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+        after(&scanStop, 60) { [weak self] in self?.central.stopScan() }
+    }
+
+    private func use(_ p: CBPeripheral) {
+        peripheral = p
+        if state.name == nil, let n = p.name, looksLikeRing(n) {
+            state.name = n
+            UserDefaults.standard.set(n, forKey: nameKey)
+        }
+        p.delegate = self
+        central.connect(p)
+    }
 
     private func after(_ slot: inout DispatchWorkItem?, _ secs: Double, _ f: @escaping () -> Void) {
         slot?.cancel()
@@ -99,14 +128,7 @@ final class RingLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     private func finish(_ note: String?) {
         deadline?.cancel(); quiet?.cancel()
-        if job == .heart { send(0x6A, [1, 0, 0]) }
-        central.stopScan()
-        if let p = peripheral {
-            // let the stop command go out before dropping the link
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.central.cancelPeripheralConnection(p) }
-        }
-        peripheral = nil
-        rx = nil
+        if job == .heart { send(0x6A, [1, 0, 0]) }  // 심박 LED 끄기
         job = nil
         state.note = note
         onChange?()
@@ -133,16 +155,19 @@ final class RingLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             state.charging = d[2] != 0
             state.readAt = Date()
             onChange?()
+            guard job == .read else { return }
             stepSum = 0; meterSum = 0
             send(0x43, [0, 0x0F, 0x00, 0x5F, 0x01])  // today's step log
             after(&quiet, 4) { [weak self] in self?.stepsDone() }
         case 0x43:
+            guard job == .read else { return }
             if d[1] == 0xFF { stepsDone(); return }  // nothing logged today
             if d[1] == 0xF0 { return }               // header
             stepSum += Int(d[9]) | Int(d[10]) << 8
             meterSum += Int(d[11]) | Int(d[12]) << 8
             if Int(d[5]) == Int(d[6]) - 1 { stepsDone() } else { after(&quiet, 2) { [weak self] in self?.stepsDone() } }
         case 0x69:
+            guard job == .heart else { return }
             if d[2] != 0 { finish(d[2] == 1 ? "반지를 끼지 않았거나 헐거워요" : "측정 오류 \(d[2])"); return }
             if d[3] > 0 {
                 beats.append(Int(d[3]))
@@ -170,25 +195,20 @@ final class RingLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     // MARK: CoreBluetooth
 
     func centralManagerDidUpdateState(_ c: CBCentralManager) {
-        if c.state == .poweredOn, let j = waiting { waiting = nil; run(j) }
+        if c.state == .poweredOn { attach() } else { peripheral = nil; rx = nil; ready = false }
         onChange?()
     }
 
     func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral,
                         advertisementData ad: [String: Any], rssi: NSNumber) {
-        guard job != nil, peripheral == nil else { return }
+        guard peripheral == nil else { return }
         let name = (ad[CBAdvertisementDataLocalNameKey] as? String) ?? p.name ?? ""
-        if let saved = UserDefaults.standard.string(forKey: savedKey) {
-            guard p.identifier.uuidString == saved else { return }
-        } else {
-            guard looksLikeRing(name) else { return }
-            UserDefaults.standard.set(p.identifier.uuidString, forKey: savedKey)
-        }
-        c.stopScan()
-        if !name.isEmpty { state.name = name }
-        peripheral = p
-        p.delegate = self
-        c.connect(p)
+        guard looksLikeRing(name) else { return }
+        c.stopScan(); scanStop?.cancel()
+        UserDefaults.standard.set(p.identifier.uuidString, forKey: savedKey)
+        UserDefaults.standard.set(name, forKey: nameKey)
+        state.name = name
+        use(p)
     }
 
     func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
@@ -196,11 +216,17 @@ final class RingLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
-        if p == peripheral { finish("연결 실패: 폰이 반지를 잡고 있을 수 있어요") }
+        guard p == peripheral else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+            if self?.peripheral == p { self?.central.connect(p) }
+        }
     }
 
     func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
-        if p == peripheral, job != nil { finish("연결이 끊겼어요") }
+        guard p == peripheral else { return }
+        ready = false; rx = nil
+        if job != nil { finish("연결이 끊겼어요") } else { onChange?() }
+        c.connect(p)  // 다시 범위에 들어오면 알아서 붙는다 (기다리는 동안 전기 안 씀)
     }
 
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
@@ -215,7 +241,10 @@ final class RingLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor c: CBCharacteristic, error: Error?) {
-        if c.uuid == ringTX, c.isNotifying { start() }
+        guard c.uuid == ringTX, c.isNotifying else { return }
+        ready = true
+        onChange?()
+        if job != nil { start() }
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
@@ -223,26 +252,41 @@ final class RingLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 }
 
-/// 반지 배터리를 아끼려고 자동으로 주기적으로 붙지 않는다.
-/// 앱 시작 때 한 번, 그리고 센서 탭을 열었을 때 마지막으로 읽은 지 1시간이 넘었으면 읽는다.
+/// 연결은 유지하고, 붙어 있는 연결로 1시간마다 배터리·걸음을 읽는다(새로 붙는 비용 없음).
+/// 센서 탭을 열 때 10분이 지났으면 한 번 더 읽는다. 심박은 버튼을 눌렀을 때만(LED가 비싸다).
 @MainActor
 final class RingProvider {
     private let model: NotchModel
     private let link = RingLink()
     private var tabWatch: Any?
+    private var timer: Timer?
+    private var wasReady = false
 
     init(model: NotchModel) {
         self.model = model
-        link.onChange = { [weak self] in MainActor.assumeIsolated { self?.publish() } }
+        link.onChange = { [weak self] in MainActor.assumeIsolated { self?.changed() } }
         model.onRingRead = { [weak self] in MainActor.assumeIsolated { self?.link.run(.read) } }
         model.onRingHeart = { [weak self] in MainActor.assumeIsolated { self?.link.run(.heart) } }
         // 블루투스 권한 창이 앱 시작과 겹치지 않게 조금 뒤에 처음 읽는다
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.link.run(.read) }
+        timer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { if self?.link.ready == true { self?.link.run(.read) } }
+        }
         tabWatch = model.$tab.combineLatest(model.$expanded).sink { [weak self] tab, open in
             MainActor.assumeIsolated {
                 guard let self, open, tab == .sensors else { return }
-                if (self.link.state.readAt.map { Date().timeIntervalSince($0) > 3600 }) ?? true { self.link.run(.read) }
+                if (self.link.state.readAt.map { Date().timeIntervalSince($0) > 600 }) ?? true { self.link.run(.read) }
             }
+        }
+    }
+
+    /// 연결이 (다시) 붙는 순간, 마지막 읽기가 10분보다 오래됐으면 한 번 읽는다.
+    private func changed() {
+        let nowReady = link.ready
+        defer { wasReady = nowReady; publish() }
+        guard nowReady, !wasReady, link.job == nil else { return }
+        if (link.state.readAt.map { Date().timeIntervalSince($0) > 600 }) ?? true {
+            DispatchQueue.main.async { [weak self] in self?.link.run(.read) }
         }
     }
 
@@ -253,7 +297,7 @@ final class RingProvider {
         var r = RingInfo()
         r.name = s.name; r.battery = s.battery; r.charging = s.charging
         r.steps = s.steps; r.meters = s.meters; r.heart = s.heart; r.heartAt = s.heartAt
-        r.readAt = s.readAt; r.note = s.note; r.busy = link.job != nil
+        r.readAt = s.readAt; r.note = s.note ?? (link.ready ? nil : "연결 대기 중"); r.busy = link.job != nil
         if model.ring != r {
             if !r.busy, model.ring?.busy ?? true {
                 DNLog.note("반지 \(s.name ?? "?") 배터리 \(s.battery.map(String.init) ?? "-") 걸음 \(s.steps.map(String.init) ?? "-") 심박 \(s.heart.map(String.init) ?? "-") \(s.note ?? "")")
