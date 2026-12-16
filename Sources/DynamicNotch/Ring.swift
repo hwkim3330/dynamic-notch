@@ -223,12 +223,12 @@ final class RingLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 }
 
-/// 반지를 30분마다, 그리고 센서 탭을 열 때(10분 넘었으면) 읽어서 노치 모델에 넣는다.
+/// 반지 배터리를 아끼려고 자동으로 주기적으로 붙지 않는다.
+/// 앱 시작 때 한 번, 그리고 센서 탭을 열었을 때 마지막으로 읽은 지 1시간이 넘었으면 읽는다.
 @MainActor
 final class RingProvider {
     private let model: NotchModel
     private let link = RingLink()
-    private var timer: Timer?
     private var tabWatch: Any?
 
     init(model: NotchModel) {
@@ -238,13 +238,10 @@ final class RingProvider {
         model.onRingHeart = { [weak self] in MainActor.assumeIsolated { self?.link.run(.heart) } }
         // 블루투스 권한 창이 앱 시작과 겹치지 않게 조금 뒤에 처음 읽는다
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.link.run(.read) }
-        timer = Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.link.run(.read) }
-        }
         tabWatch = model.$tab.combineLatest(model.$expanded).sink { [weak self] tab, open in
             MainActor.assumeIsolated {
                 guard let self, open, tab == .sensors else { return }
-                if (self.link.state.readAt.map { Date().timeIntervalSince($0) > 600 }) ?? true { self.link.run(.read) }
+                if (self.link.state.readAt.map { Date().timeIntervalSince($0) > 3600 }) ?? true { self.link.run(.read) }
             }
         }
     }
